@@ -1,0 +1,85 @@
+# Publishes https://netmost.github.io. The pages are in the repository of the
+# program, BlackKostia/Network_Mesh, folder site/. Every hour this looks for a new
+# version of the program; "Run workflow" publishes the pages at once.
+name: Site
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 * * * *"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency: site
+
+jobs:
+  site:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: BlackKostia/Network_Mesh
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          repository: BlackKostia/Network_Mesh
+          ref: main
+          path: source
+
+      - name: Look for a new version
+        id: look
+        run: |
+          version=$(gh release view --repo "$SOURCE" --json tagName --jq .tagName)
+          version=${version#v}
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          # The pages have to be made for this address.
+          if ! grep -qx 'address=https://netmost.github.io' source/site/build.sh; then
+            echo "::notice::The pages are not for this address yet."; exit
+          fi
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            [ "$version" != "$(cat version 2>/dev/null)" ] || exit 0
+            # The file for macOS comes after the others.
+            running=$(gh api "repos/$SOURCE/actions/workflows/release.yml/runs?per_page=1" --jq '.workflow_runs[] | select(.status != "completed").id')
+            [ -z "$running" ] || { echo "::notice::The release is not complete yet."; exit; }
+          fi
+          echo "yes=1" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        if: steps.look.outputs.yes
+        run: |
+          source/site/build.sh public "$VERSION"
+          # A button whose file is missing leads to the list of all files.
+          gh release view "v$VERSION" --repo "$SOURCE" --json assets --jq '.assets[].name' > assets
+          find public -name index.html > pages
+          xargs grep -oh 'releases/download/[^"]*' < pages | sort -u | while read -r link; do
+            grep -qxF "${link##*/}" assets || { echo "::warning::${link##*/} is not in the release"; xargs sed -i "s|$link|releases/latest|" < pages; }
+          done
+          ls public/index.html public/uk/index.html public/try/index.html
+
+      - uses: actions/upload-pages-artifact@v5
+        if: steps.look.outputs.yes
+        with:
+          path: public
+
+      - uses: actions/deploy-pages@v5
+        id: deploy
+        if: steps.look.outputs.yes
+
+      # It also shows GitHub that the repository is in use: after 60 days without
+      # a commit it stops the timetable.
+      - name: Remember the version
+        if: steps.look.outputs.yes
+        run: |
+          [ "$VERSION" != "$(cat version 2>/dev/null)" ] || exit 0
+          echo "$VERSION" > version
+          git add version
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "Site of version $VERSION"
+          git push
